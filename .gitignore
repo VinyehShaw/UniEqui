@@ -1,0 +1,19 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/
+
+# Data and checkpoints
+data/
+few_shot/
+output/
+output_eval/
+debug_out/
+*.pt
+*.pth
+*.pth.tar*
