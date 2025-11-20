@@ -21,6 +21,13 @@ def get_vmfcoop_cfg(cfg):
 
 
 class SphericalContrastiveLoss(nn.Module):
+    """
+    Spherical Contrastive Loss (L_sc) as defined in Eq. (7) & (8):
+    Constructs a prototype-anchor affinity matrix S = tau * P @ U^T,
+    where P are normalized prompt features and U are normalized unified semantic anchors.
+    Applies row-wise softmax cross-entropy to pull each prompt toward its correct anchor
+    and push it away from all other distractor anchors.
+    """
     def __init__(self, initial_kappa=64.0, final_kappa=128.0, max_epoch=100):
         super().__init__()
         self.initial_kappa = initial_kappa
@@ -28,17 +35,17 @@ class SphericalContrastiveLoss(nn.Module):
         self.max_epoch = max_epoch
 
     def get_kappa(self, epoch):
-        # Cosine annealing for concentration parameter kappa
+        # Cosine annealing for concentration parameter kappa (temperature tau)
         return self.final_kappa + 0.5 * (self.initial_kappa - self.final_kappa) * (
             1 + math.cos(math.pi * epoch / self.max_epoch)
         )
 
-    def forward(self, prompt_feats, attractors, epoch):
+    def forward(self, prompt_feats, anchors, epoch):
         kappa = self.get_kappa(epoch)
         prompt_feats = F.normalize(prompt_feats, dim=-1)
-        attractors = F.normalize(attractors, dim=-1)
+        anchors = F.normalize(anchors, dim=-1)
 
-        sim_matrix = kappa * (prompt_feats @ attractors.t())
+        sim_matrix = kappa * (prompt_feats @ anchors.t())
         sim_matrix = sim_matrix - sim_matrix.max(dim=1, keepdim=True)[0]  # Log-sum-exp trick
 
         targets = torch.arange(sim_matrix.size(0), device=sim_matrix.device)
@@ -274,6 +281,9 @@ class vMFCoOp(TrainerX):
             biomedclip_model = biomedclip_model.float()
         biomedclip_model = biomedclip_model.eval().cuda()
 
+        # ---------------------------------------------------------------------
+        # 1. CLIP Semantic Anchor Field F_C: {mu_C, kappa_C} (Eq. 2)
+        # ---------------------------------------------------------------------
         # Compute 512-dim CLIP global prior mu_C and kappa_C from word embeddings
         we = biomedclip_model.text.transformer.embeddings.word_embeddings.weight  # [V, 768]
         mean_w = we.mean(dim=0, keepdim=True)  # [1, 768]
@@ -284,10 +294,12 @@ class vMFCoOp(TrainerX):
         proj_layer = biomedclip_model.text.proj
         mu_C_512 = proj_layer(mu_C_embed.unsqueeze(0)).squeeze(0)  # [512]
         R_C = mu_C_512.norm().item()
-        mu_C = mu_C_512 / R_C  # Normalize onto hypersphere S^{D-1} [512]
+        mu_C = mu_C_512 / R_C  # Normalize onto hypersphere S^{d-1} [512]
         kappa_C = (R_C * (512 - R_C**2)) / (1 - R_C**2 + 1e-12)
 
-        # Collect LLM template features and compute class attractor anchors
+        # ---------------------------------------------------------------------
+        # 2. LLM Semantic Prototype Field F_{L,c}: {mu_{L,c}, kappa_{L,c}} (Eq. 3)
+        # ---------------------------------------------------------------------
         tokenizer = get_tokenizer(
             "hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"
         )
@@ -315,7 +327,12 @@ class vMFCoOp(TrainerX):
 
         fixed_embeddings = torch.cat(all_teacher_features, dim=1)  # [n_cls, n_pr, 512]
 
-        attractor_list = []
+        # ---------------------------------------------------------------------
+        # 3. Unified Semantic Anchors u_i = (a_C + c_i) / ||a_C + c_i||_2 (Eq. 4)
+        #    where a_C = kappa_C * mu_C (CLIP anchor vector)
+        #    and c_i = kappa_{L,c} * mu_{L,c} (LLM prototype vector)
+        # ---------------------------------------------------------------------
+        unified_anchor_list = []
         for c in range(n_cls):
             feats_c = fixed_embeddings[c]  # [n_pr, 512]
             feats_c = feats_c / feats_c.norm(dim=1, keepdim=True)  # L2 normalize
@@ -323,28 +340,48 @@ class vMFCoOp(TrainerX):
             R_c = mean_c.norm(dim=1, keepdim=True).item()
             mu_L_c = (mean_c / R_c).squeeze(0)  # [512]
             kappa_L_c = (R_c * (512 - R_c**2)) / (1 - R_c**2 + 1e-12)
-            alpha_c = kappa_C * mu_C + kappa_L_c * mu_L_c  # [512]
-            m_star_c = alpha_c / alpha_c.norm()  # Unit normalize to 512-dim hypersphere
-            attractor_list.append(m_star_c)
+            
+            a_C = kappa_C * mu_C  # CLIP anchor vector
+            c_i = kappa_L_c * mu_L_c  # LLM prototype vector
+            u_i_unnorm = a_C + c_i  # [512]
+            u_i = u_i_unnorm / u_i_unnorm.norm()  # Unit normalize to S^{d-1}
+            unified_anchor_list.append(u_i)
 
-        attractor_arr = torch.stack(attractor_list, dim=0).cuda()  # [n_cls, 512]
+        unified_anchors = torch.stack(unified_anchor_list, dim=0).cuda()  # [n_cls, 512]
 
-        # 1) Save initial attractors as buffer (fixed semantic anchors)
-        tmp_attractor_init = attractor_arr.clone().detach()
+        # 1) Save unified semantic anchors as buffer u_i
+        anchor_init = unified_anchors.clone().detach()
 
-        # 2) Define learnable attractor offset and scale parameters
-        attractor_delta = nn.Parameter(torch.zeros_like(attractor_arr))  # [n_cls, 512]
-        attractor_scale = nn.Parameter(torch.tensor(0.5, dtype=torch.float32).cuda())
+        # 2) Define learnable anchor offset delta_i and scaling factor alpha (Eq. 5)
+        anchor_delta = nn.Parameter(torch.zeros_like(unified_anchors))  # [n_cls, 512]
+        anchor_scale = nn.Parameter(torch.tensor(0.5, dtype=torch.float32).cuda())
 
-        # Build CustomCLIP and register attractor buffers/parameters
-        print("Building vMFCoOp model with hyperspherical semantic attractors")
+        # Build CustomCLIP and register semantic anchor buffers/parameters
+        print("Building vMFCoOp model with Unified Hyperspherical Semantic Anchors")
         self.model = CustomCLIP(cfg, classnames, biomedclip_model.eval())
-        self.model.register_buffer("attractor_init", tmp_attractor_init)
-        self.model.attractor_delta = attractor_delta
-        self.model.attractor_scale = attractor_scale
+        self.model.register_buffer("anchor_init", anchor_init)
+        self.model.anchor_delta = anchor_delta
+        self.model.anchor_scale = anchor_scale
+
+        # Backward compatibility properties/aliases on self.model
+        CustomCLIP.attractor_init = property(lambda m: m.anchor_init)
+        CustomCLIP.attractor_delta = property(
+            lambda m: m.anchor_delta,
+            lambda m, val: setattr(m, "anchor_delta", val),
+        )
+        CustomCLIP.attractor_scale = property(
+            lambda m: m.anchor_scale,
+            lambda m, val: setattr(m, "anchor_scale", val),
+        )
 
         print("Turning off gradients in both the image and the text encoder")
-        names_to_update = ["prompt_learner.ctx", "attractor_delta", "attractor_scale"]
+        names_to_update = [
+            "prompt_learner.ctx",
+            "anchor_delta",
+            "anchor_scale",
+            "attractor_delta",
+            "attractor_scale",
+        ]
         for name, param in self.model.named_parameters():
             if name not in names_to_update:
                 param.requires_grad_(False)
@@ -389,16 +426,24 @@ class vMFCoOp(TrainerX):
         logits, prompt_feats_raw, image_feats = model(image)
         loss_ce = symmetric_cross_entropy(logits, label, alpha=1.0, beta=1.0)
 
-        # Compute semantic attractor with learnable offset
-        raw_attractor = model.attractor_init + model.attractor_scale * model.attractor_delta  # [n_cls, 512]
-        attractor = raw_attractor / raw_attractor.norm(dim=1, keepdim=True)  # [n_cls, 512]
+        # ---------------------------------------------------------------------
+        # Semantic Anchor Loss L_anc (Eq. 5 & 6)
+        # Dynamic target anchor: u_i^d = u_i + alpha * delta_i
+        # Normalized target anchor: \tilde{u}_i^d = u_i^d / ||u_i^d||_2
+        # ---------------------------------------------------------------------
+        raw_anchor = model.anchor_init + model.anchor_scale * model.anchor_delta  # [n_cls, 512]
+        target_anchor = raw_anchor / raw_anchor.norm(dim=1, keepdim=True)  # [n_cls, 512]
 
+        # Normalized prompt features \tilde{P}_{c_i}
         prompt_feats = prompt_feats_raw / prompt_feats_raw.norm(dim=1, keepdim=True)  # [n_cls, 512]
-        loss_anchor = torch.sum((prompt_feats - attractor) ** 2) / model.n_cls
+        loss_anchor = torch.sum((prompt_feats - target_anchor) ** 2) / model.n_cls
 
-        # Spherical contrastive loss
+        # ---------------------------------------------------------------------
+        # Spherical Contrastive Loss L_sc (Eq. 7 & 8)
+        # Pulls prompt embeddings toward correct anchor while repelling distractors
+        # ---------------------------------------------------------------------
         epoch = self.epoch
-        loss_sc, sc_acc = self.spherical_contrast_loss(prompt_feats, attractor, epoch)
+        loss_sc, sc_acc = self.spherical_contrast_loss(prompt_feats, target_anchor, epoch)
 
         loss_total = loss_ce + lambda_anchor * loss_anchor + lambda_sc * loss_sc
 
@@ -411,7 +456,7 @@ class vMFCoOp(TrainerX):
             "acc": compute_accuracy(logits, label)[0].item(),
             "loss_anchor": loss_anchor.item(),
             "loss_sc": loss_sc.item(),
-            "scale": model.attractor_scale.item(),
+            "scale": model.anchor_scale.item(),
             "logit_scale": model.logit_scale.item(),
         }
 
@@ -444,6 +489,16 @@ class vMFCoOp(TrainerX):
             checkpoint = load_checkpoint(model_path)
             state_dict = checkpoint["state_dict"]
             epoch_id = checkpoint["epoch"]
+
+            # Remap legacy attractor keys to anchor keys for backward compatibility
+            key_remaps = {
+                "attractor_init": "anchor_init",
+                "attractor_delta": "anchor_delta",
+                "attractor_scale": "anchor_scale",
+            }
+            for old_key, new_key in key_remaps.items():
+                if old_key in state_dict and new_key not in state_dict:
+                    state_dict[new_key] = state_dict.pop(old_key)
 
             # Ignore fixed token_prefix / token_suffix buffers
             if "prompt_learner.token_prefix" in state_dict:

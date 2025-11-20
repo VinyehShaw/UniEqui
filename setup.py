@@ -6,7 +6,7 @@ setup(
     description="vMFCoOp: Towards Equilibrium on a Unified Hyperspherical Manifold for Prompting Biomedical VLMs (AAAI 2026)",
     author="Minye Shao",
     author_email="im.minye.shao@gmail.com",
-    url="https://github.com/VinyehShaw/vmfcoop",
+    url="https://github.com/VinyehShaw/UniEqui",
     package_dir={"": "src"},
     packages=find_packages(where="src"),
     classifiers=[
